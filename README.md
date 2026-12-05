@@ -76,8 +76,20 @@ Any combination of CR and LF terminates a command. `*HLP?` prints this list on t
 | `SYSTem:SAVe`                   | Save settings to flash (loaded at power-up)                  |
 | `SYSTem:PRESet`                 | Restore default settings (not saved until `SYSTem:SAVe`)     |
 | `SYSTem:BRIDge`                 | Transparent mode PC <-> instrument                           |
+| `SYSTem:DTR <0\|1>`             | 1 = send to the PC only with DTR set (default), 0 = also without DTR |
+| `SYSTem:DTR?`                   | Current DTR setting                                          |
+| `SYSTem:RECovery?`              | Recovery steps since power-up: `soft,hard,uptime_s`          |
 
 Leave bridge mode like a modem: 1 s pause, `+++`, 1 s pause. The Pico answers `SCPI`.
+
+The USB CDC port sends nothing while the PC program keeps DTR off (TinyUSB behaviour).
+Terminals and the Arduino IDE set DTR. For programs that never set it, use
+`SYSTem:DTR 0` and `SYSTem:SAVe`; lines written while no program reads the port are
+partly dropped, so a few stale lines may arrive right after the port is opened.
+
+Link recovery: when no valid frame comes from the instrument for 5 s, the Pico configures
+the CH340 again (twice), then re-enumerates the instrument as if it were replugged.
+Without any device mounted, enumeration is retried every 10 s.
 
 An open thermocouple or stale data is reported as `9.91E+37` (SCPI "not a number").
 Real-time values are not updated while a log download is running.

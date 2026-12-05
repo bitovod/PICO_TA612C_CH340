@@ -34,6 +34,11 @@
 //   DATA:RAW?                     raw bytes of the last download as hex, 16 bytes per line
 //   SYSTem:BRIDge                 transparent mode PC <-> instrument (terminal, original SW);
 //                                 exit like a modem: 1 s pause, "+++", 1 s pause
+//   SYSTem:DTR <0|1>              1 = send to PC only with DTR set (default),
+//                                 0 = send also without DTR (programs that do not set it, e.g. QtDMM)
+//   SYSTem:DTR?                   current DTR setting
+//   SYSTem:RECovery?              USB recovery steps since power-up: soft,hard,uptime_s
+// No valid frame for 5 s: CDC re-init (2x), then USB re-enumeration of the instrument.
 // Open probe or stale data returns 9.91E+37 (SCPI NaN).
 // Real-time values are not updated while a download is running.
 //
@@ -52,6 +57,7 @@
 // TinyUSB config checks __has_include("pio_usb.h") to enable the PIO-USB host driver
 #include "pio_usb.h"
 #include <Adafruit_TinyUSB.h>
+#include "host/hcd.h"                // hcd_event_device_attach() for USB recovery
 #include "pico/mutex.h"
 #include "pico/util/queue.h"
 #include "Bit_scpi_parser.h"
@@ -69,6 +75,9 @@
 #define INST_POLL_MS        500         // real-time request period
 #define INST_STALE_MS       3000        // data older than this is invalid
 #define INST_START_DELAY_MS 200         // delay after mount before first command
+#define INST_RECOVER_MS     5000        // no valid frame this long = recovery step
+#define INST_RECOVER_SOFT   2           // CDC re-init attempts before USB re-enumeration
+#define INST_REATTACH_MS    10000       // no device mounted this long = try enumeration again
 
 #define LED_ENABLED         1           // WS2812 status LED
 #define LED_FULL_STATUS     1           // 0 = bring-up test: slow red blink only
@@ -93,7 +102,7 @@
 #define LOG_START_TIMEOUT   3000        // no logged frame within this time = error
 #define LOG_IDLE_MS         1000        // line silent this long = download finished
 
-static const char BRIDGE_VERSION[] = "0.6";
+static const char BRIDGE_VERSION[] = "0.7";
 static const char SCPI_NAN[] = "9.91E+37";
 
 //--------------------------------------------------------------------
@@ -121,7 +130,8 @@ struct Settings
 {
     uint32_t magic;
     uint16_t version;
-    uint16_t reserved;
+    uint8_t  ignoreDtr;                 // 1 = send to PC also without DTR (was reserved, 0 in old records)
+    uint8_t  reserved;
     uint32_t autoPeriodMs;              // 0 = auto output off
     uint32_t check;
 };
@@ -175,6 +185,8 @@ static inline void ledMark(volatile uint32_t& t)
 static volatile bool     usbMounted = false;
 static volatile bool     usbReady = false;      // line coding + DTR/RTS done
 static volatile uint32_t usbReadyMs = 0;
+static volatile uint32_t usbRecSoft = 0;        // CDC re-init steps since power-up (core1 writes)
+static volatile uint32_t usbRecHard = 0;        // re-enumeration steps since power-up (core1 writes)
 
 static char lastError[48] = "";
 
@@ -186,13 +198,15 @@ static Settings settings;
 
 static uint32_t settingsCheck(const Settings& s)
 {
-    return s.magic ^ ((uint32_t)s.version << 16) ^ s.autoPeriodMs ^ 0xA5A5A5A5UL;
+    // ignoreDtr = 0 keeps the check of records saved by older versions valid
+    return s.magic ^ ((uint32_t)s.version << 16) ^ s.autoPeriodMs ^ ((uint32_t)s.ignoreDtr << 8) ^ 0xA5A5A5A5UL;
 }
 
 static void settingsDefault()
 {
     settings.magic = SETTINGS_MAGIC;
     settings.version = SETTINGS_VERSION;
+    settings.ignoreDtr = 0;
     settings.reserved = 0;
     settings.autoPeriodMs = 0;
     settings.check = settingsCheck(settings);
@@ -220,6 +234,66 @@ static bool settingsSave()
     EEPROM.put(0, settings);
     return EEPROM.commit();
 }
+
+//--------------------------------------------------------------------
+// PC port: Serial with optional output without DTR
+//--------------------------------------------------------------------
+
+// TinyUSB CDC (Adafruit_USBD_CDC) drops all output while the host has DTR off.
+// Some programs never set DTR, so with settings.ignoreDtr the output is written
+// straight into the CDC FIFO. If nobody reads it, the oldest data is dropped,
+// so at most one FIFO of stale lines arrives when the port is opened later.
+class HostPort : public Stream
+{
+public:
+    int available() override
+    {
+        return Serial.available();
+    }
+
+    int read() override
+    {
+        return Serial.read();
+    }
+
+    int peek() override
+    {
+        return Serial.peek();
+    }
+
+    void flush() override
+    {
+        Serial.flush();
+    }
+
+    size_t write(uint8_t c) override
+    {
+        return write(&c, 1);
+    }
+
+    size_t write(const uint8_t* buf, size_t n) override
+    {
+        if ((settings.ignoreDtr == 0) || tud_cdc_n_connected(0))
+        {
+            return Serial.write(buf, n);
+        }
+        if (!tud_mounted())
+        {
+            return n;                   // no PC, nothing to do
+        }
+        if (tud_cdc_n_write_available(0) < n)
+        {
+            tud_cdc_n_write_clear(0);   // nobody reads: keep the newest data
+        }
+        tud_cdc_n_write(0, buf, n);
+        tud_cdc_n_write_flush(0);
+        return n;
+    }
+
+    using Print::write;
+};
+
+static HostPort hostPort;
 
 //--------------------------------------------------------------------
 // core0 - SCPI
@@ -363,6 +437,43 @@ static void cmdPreset(SCPI_C commands, SCPI_P parameters, Stream& out)
     settingsDefault();
 }
 
+static void cmdDtr(SCPI_C commands, SCPI_P parameters, Stream& out)
+{
+    if (parameters.Size() < 1)
+    {
+        setError("-109,\"Missing parameter\"");
+        return;
+    }
+    String p = String(parameters[0]);
+    p.toUpperCase();
+    if ((p == "1") || (p == "ON"))
+    {
+        settings.ignoreDtr = 0;
+    }
+    else if ((p == "0") || (p == "OFF"))
+    {
+        settings.ignoreDtr = 1;
+    }
+    else
+    {
+        setError("-224,\"Illegal parameter value\"");
+    }
+}
+
+static void cmdDtrQ(SCPI_C commands, SCPI_P parameters, Stream& out)
+{
+    out.println(settings.ignoreDtr ? 0 : 1);
+}
+
+static void cmdRecoveryQ(SCPI_C commands, SCPI_P parameters, Stream& out)
+{
+    out.print(usbRecSoft);
+    out.print(',');
+    out.print(usbRecHard);
+    out.print(',');
+    out.println(millis() / 1000);
+}
+
 // Periodic auto output of all channels, paused during logged data download
 static void autoTask()
 {
@@ -385,7 +496,7 @@ static void autoTask()
 
     InstData d;
     snapshot(d);
-    printAllTemps(Serial, d, isFresh(d));
+    printAllTemps(hostPort, d, isFresh(d));
 }
 
 static void cmdConnected(SCPI_C commands, SCPI_P parameters, Stream& out)
@@ -676,6 +787,9 @@ static void cmdHelp(SCPI_C commands, SCPI_P parameters, Stream& out)
     out.println(F("SYSTem:PRESet                restore defaults (not saved until SYSTem:SAVe)"));
     out.println(F("DATA:RAW?                    raw bytes of the last download, hex"));
     out.println(F("SYSTem:BRIDge                transparent PC <-> instrument, exit: 1 s, +++, 1 s"));
+    out.println(F("SYSTem:DTR <0|1>             1 = output only with DTR (default), 0 = also without"));
+    out.println(F("SYSTem:DTR?                  current DTR setting"));
+    out.println(F("SYSTem:RECovery?             USB recovery steps: soft,hard,uptime_s"));
     out.println(F("Values in degC, open probe or no data = 9.91E+37"));
 }
 
@@ -815,6 +929,9 @@ void setup()
     scpi.RegisterCommand(F("SYSTem:PRESet"), &cmdPreset);
     scpi.RegisterCommand(F("DATA:RAW?"), &cmdDataRaw);
     scpi.RegisterCommand(F("SYSTem:BRIDge"), &cmdBridge);
+    scpi.RegisterCommand(F("SYSTem:DTR"), &cmdDtr);
+    scpi.RegisterCommand(F("SYSTem:DTR?"), &cmdDtrQ);
+    scpi.RegisterCommand(F("SYSTem:RECovery?"), &cmdRecoveryQ);
 }
 
 void loop()
@@ -830,7 +947,7 @@ void loop()
     {
         ledMark(ledCmdMs);
     }
-    scpi.ProcessInput(Serial, "");      // "" = any combination of CR and LF
+    scpi.ProcessInput(hostPort, "");    // "" = any combination of CR and LF
     autoTask();
     ledTask();
 }
@@ -842,6 +959,59 @@ void loop()
 static Ta612cParser parser;
 static uint32_t logFrames = 0;          // logged frames received in current download
 static uint32_t lastRxMs = 0;           // millis() of last received byte
+
+// Recovery of a stuck instrument link (core1 only)
+static uint32_t lastGoodMs = 0;         // millis() of last valid frame, mount or recovery step
+static uint8_t  recoverStep = 0;        // soft attempts done since the last valid frame
+static uint32_t lastMountedMs = 0;      // millis() when a device was last seen mounted
+static uint8_t  cdcIdx = 0;             // CDC index of the instrument
+static cdc_line_coding_t lineCoding;
+
+static void lineCodingDone(tuh_xfer_t* xfer);
+
+// Line coding, then DTR + RTS (chained in lineCodingDone), then usbReady
+static void cdcConfigure()
+{
+    usbReady = false;
+    lineCoding.bit_rate  = INST_BAUD;
+    lineCoding.stop_bits = 0;           // 1 stop bit
+    lineCoding.parity    = 0;           // none
+    lineCoding.data_bits = 8;
+    tuh_cdc_set_line_coding(cdcIdx, &lineCoding, lineCodingDone, cdcIdx);
+}
+
+// Called when no valid frame came for INST_RECOVER_MS (instrument mounted)
+// or no device was mounted for INST_REATTACH_MS.
+static void recoverLink(uint32_t now)
+{
+    if (usbMounted)
+    {
+        // Periodic retries without any device are not counted nor flashed
+        ledMark(ledErrMs);
+    }
+    lastGoodMs = now;                   // give each step time to work
+    parser = Ta612cParser();
+
+    if (usbMounted && (recoverStep < INST_RECOVER_SOFT))
+    {
+        // Soft: configure the CH340 again and restart the protocol
+        usbRecSoft = usbRecSoft + 1;
+        recoverStep++;
+        cdcConfigure();
+    }
+    else
+    {
+        // Hard: re-enumerate as if replugged (the stack removes the device first,
+        // then resets the port; harmless when nothing is connected)
+        if (usbMounted)
+        {
+            usbRecHard = usbRecHard + 1;
+        }
+        recoverStep = 0;
+        usbReady = false;
+        hcd_event_device_attach(1, false);
+    }
+}
 
 static void sendCmd(uint8_t cmd)
 {
@@ -877,6 +1047,8 @@ static void bridgeTask1()
 static void handleFrame()
 {
     ledMark(ledRxMs);
+    lastGoodMs = millis();
+    recoverStep = 0;
 
     if (parser.cmd == TA612C_CMD_REALTIME)
     {
@@ -946,6 +1118,30 @@ static void instrumentTask()
     static uint32_t lastBadFrames = 0;
     static bool wasBridge = false;
 
+    // Link watchdog, not while the instrument is legitimately quiet for us
+    uint32_t nowW = millis();
+    if (usbMounted)
+    {
+        lastMountedMs = nowW;
+        bool busy = bridgeMode || (logState == LOG_BUSY) || logRequest;
+        if (busy)
+        {
+            lastGoodMs = nowW;
+        }
+        else if ((nowW - lastGoodMs) >= INST_RECOVER_MS)
+        {
+            recoverLink(nowW);
+            phase = P_IDLE;
+            return;
+        }
+    }
+    else if ((nowW - lastMountedMs) >= INST_REATTACH_MS)
+    {
+        lastMountedMs = nowW;
+        recoverLink(nowW);
+        return;
+    }
+
     if (!usbMounted || !usbReady || !SerialHost.connected())
     {
         if (logState == LOG_BUSY)
@@ -967,6 +1163,7 @@ static void instrumentTask()
     if (wasBridge)
     {
         wasBridge = false;
+        lastGoodMs = millis();
         parser = Ta612cParser();        // drop any partial frame from the bridge session
         lastBadFrames = 0;
         tPoll = millis() - INST_POLL_MS;
@@ -1143,14 +1340,10 @@ extern "C"
     {
         SerialHost.mount(idx);
 
-        static cdc_line_coding_t lc;
-        lc.bit_rate  = INST_BAUD;
-        lc.stop_bits = 0;               // 1 stop bit
-        lc.parity    = 0;               // none
-        lc.data_bits = 8;
-        tuh_cdc_set_line_coding(idx, &lc, lineCodingDone, idx);
+        cdcIdx = idx;
+        cdcConfigure();
 
-        usbReady = false;
+        lastGoodMs = millis();
         usbMounted = true;
 
         mutex_enter_blocking(&dataMtx);
