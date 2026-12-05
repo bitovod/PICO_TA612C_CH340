@@ -1,0 +1,17 @@
+# Manufacturer documentation (not ours to redistribute)
+*.pdf
+
+# Reference pictures downloaded from the web
+case/*.jpg
+
+# Combined preview export, the printable parts are the _bottom/_lid files
+case/PICO_TA612C_case.stl
+
+# Build output and editor files
+build/
+*.bin
+*.uf2
+*.elf
+.vscode/
+desktop.ini
+Thumbs.db
